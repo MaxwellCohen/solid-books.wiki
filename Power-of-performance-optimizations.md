@@ -1,10 +1,12 @@
-Three focused changes to [solid-books](https://github.com/MaxwellCohen/solid-books) took the mobile PageSpeed Insights score from **80 to 99** and mobile Largest Contentful Paint (LCP) from **4.66 s ("poor") to 2.10 s ("good")**, without making the JavaScript bundle any bigger.
+I ran [solid-books](https://github.com/MaxwellCohen/solid-books) through PageSpeed Insights and got a 79 on mobile. Desktop was fine at 98, but on a phone the first book cover took 4.7 seconds to show up. That's firmly in "poor" territory, and for a demo meant to show off how fast Solid is, it was a little embarrassing.
 
-Both sites are live and run the same app: [solid-books.vercel.app](https://solid-books.vercel.app/) is `main`, and [solid-books-optimized.vercel.app](https://solid-books-optimized.vercel.app/) is the [`optimized`](https://github.com/MaxwellCohen/solid-books/tree/optimized) branch.
+So I went after it. Three fairly boring changes later, the mobile score is 99 and that cover shows up in about 2.1 seconds. The JavaScript bundle didn't grow at all.
 
-## PageSpeed Insights results
+You can compare the two yourself. [solid-books.vercel.app](https://solid-books.vercel.app/) is still running `main`, and [solid-books-optimized.vercel.app](https://solid-books-optimized.vercel.app/) is running the [`optimized`](https://github.com/MaxwellCohen/solid-books/tree/optimized) branch. Same app, same data.
 
-Measured with the PageSpeed Insights API, 5 runs per URL and device; the tables show medians. The baseline matches the original report that started this work (score 79, LCP 4.7 s).
+## The numbers
+
+These come from the PageSpeed Insights API. I ran each URL five times per device, since single runs bounce around by a few points, and took the median. The `main` numbers line up with the report I started from, which is reassuring.
 
 **Mobile**
 
@@ -31,25 +33,53 @@ Measured with the PageSpeed Insights API, 5 runs per URL and device; the tables 
 | Speed Index | 1.55 s | **0.43 s** |
 | Images | 1,194 KB | **126 KB** |
 
-- **Mobile LCP is now "good".** It dropped from 4.66 s to 2.10 s, under the 2.5 s threshold, and stayed between 2.10 and 2.25 s across runs.
-- **No render-blocking requests remain**, which accounts for most of the 0.9 s gain in First Contentful Paint (FCP) on mobile.
-- **Images are 81% smaller on mobile** (90% on desktop).
-- **Total Blocking Time (TBT) rose from 0 to 50 ms on mobile** with the same amount of JS. That's still well inside "good" (under 200 ms) and looks like run-to-run noise, but it's the only metric that didn't improve.
+The one I cared about most was mobile LCP, and it's now under the 2.5 second line where Google starts calling it "good". It also stopped jumping around. Every run landed between 2.10 and 2.25 seconds.
 
-## What changed
+The biggest single win was images. The page used to download about 1.2 MB of book covers, and now it's around 226 KB on a phone and 126 KB on desktop.
 
-The work was split into separate commits so each change could be measured on its own.
+Total Blocking Time went from 0 to 50 ms on mobile. I didn't add any JavaScript, so I'm fairly sure that's just noise, and it's still nowhere near the 200 ms limit. I'd rather mention it than pretend every number went down.
 
-1. **Self-hosted variable fonts.** Geist now comes from `@fontsource-variable` instead of Google Fonts, and the latin font file is preloaded. This removes a cross-origin stylesheet that blocked rendering for about 750 ms.
-2. **Inlined CSS.** The whole Tailwind stylesheet is about 8 KB gzipped, so it goes straight into `<head>` instead of being a separate render-blocking request. It's wrapped in `<NoHydration>` so the CSS isn't also bundled into the client JS.
-3. **Covers through the host's image optimizer.** Nitro's `vercel.config.images` and `netlify.config.images` options set up Vercel's and Netlify's image CDNs. Covers get an AVIF/WebP `srcset`, `sizes` values that match the real grid and detail layouts (the old ones overstated the width by about 2× on desktop), and explicit `width`/`height`. Preload links mirror the `srcset` through `imagesrcset`/`imagesizes`, so no cover downloads twice.
-4. **Guardrails in CI.** A budget script fails the build on any render-blocking CSS or third-party request, or when CSS, JS (including deferred scripts) or preload counts grow past their limits. Playwright tests check that the main content and LCP image are in the server HTML before hydration, that fonts load without layout shift, that each cover downloads once at the rendered size, and that an early scroll survives hydration.
+## What I actually changed
 
-One experiment didn't make it in: giving only the first 3 covers `fetchpriority="high"` (instead of 10) made no measurable difference, so it was reverted.
+I did this as a handful of small commits so I could measure each one on its own instead of guessing which change helped.
 
-## A second measurement: Lighthouse
+### 1. Stop loading fonts from Google
 
-The same Lighthouse engine, run from a laptop against both live deployments with Lighthouse's standard simulated mobile and desktop throttling, 5 runs each (medians):
+The site pulled Geist from Google Fonts. That sounds harmless, but it means the browser has to connect to two more servers and download a stylesheet before it can draw any text. PageSpeed blamed it for about 750 ms of blocking.
+
+I switched to the `@fontsource-variable` packages, so the font files now ship with the app, and added a preload for the one font file the home page actually needs. First paint on mobile dropped by almost a second from this change alone.
+
+### 2. Put the CSS straight into the page
+
+All of the site's CSS, Tailwind included, is about 8 KB gzipped. That's small enough that making the browser fetch it as a separate file costs more than it saves, so now it's written directly into the `<head>` of every page.
+
+There was one Solid-specific catch. Because the document gets hydrated, a plain `<style>` tag would have shipped the whole stylesheet a second time inside the client JavaScript. Wrapping it in `<NoHydration>` keeps it server-only, and the browser leaves the existing tag alone.
+
+### 3. Serve covers at the size they're actually shown
+
+This is where most of the weight was. Every cover was the full Goodreads JPEG, some of them 250 KB, displayed in a grid tile about 116 pixels wide on a phone.
+
+Vercel and Netlify both have image optimizers built in, and Nitro can set them up through its `vercel.config.images` and `netlify.config.images` options. Covers now use a `srcset`, so the browser picks a size and gets AVIF or WebP back. I also fixed the `sizes` attribute, which was claiming the images were about twice as wide as they really are on desktop, and gave every image an explicit width and height.
+
+The detail that's easy to miss: the top covers are preloaded in the `<head>`, and those preload links have to describe exactly the same `srcset` and `sizes` as the `<img>` tags. If they don't match, the browser downloads each cover twice and the preload makes things slower.
+
+### 4. Make it hard to undo
+
+Performance work tends to quietly regress, so I added a couple of guardrails to CI.
+
+A small budget script builds the site and fails if there's any render-blocking CSS, any third-party script or stylesheet in the way of rendering, or if the CSS, the JavaScript (counting deferred scripts too), or the number of preloads grows past a set limit.
+
+There are also four Playwright tests. They check that the main content and the first cover are already in the server HTML before any JavaScript runs, that fonts load without shifting the layout, that each cover downloads exactly once at a sensible size, and that scrolling before the page finishes hydrating doesn't snap you back to the top.
+
+My first version of the "downloads once" test passed even when I broke it on purpose, because on a high-density phone screen every option rounds up to the biggest image. Running it at 1× pixel density fixed that, and now it catches the mismatch.
+
+### What didn't work
+
+I tried marking only the first three covers as high priority instead of the first ten, on the theory that they'd stop fighting over bandwidth. It made no measurable difference, so I took it back out.
+
+## Checking it a second way
+
+Before I had PageSpeed numbers, I ran Lighthouse from my laptop against both live sites. It's the same engine with the same simulated phone and network, five runs each, medians again.
 
 **Mobile**
 
@@ -76,12 +106,4 @@ The same Lighthouse engine, run from a laptop against both live deployments with
 | Image render delay (part of LCP) | 423 ms | **33 ms** |
 | Images | 1,191 KB | **117 KB** |
 
-- **LCP is faster and steadier.** On `main`, mobile LCP swung between 2.3 and 4.4 s across runs, which is how PageSpeed Insights can report 4.7 s and a score of 79. The optimized site stayed between 1.4 and 1.9 s.
-- **The two render-blocking requests are gone** (the Google Fonts and app stylesheets). That's where the FCP gain comes from.
-- **Images are much smaller and sized to the layout.** Vercel serves AVIF at the rendered size, so desktop gets smaller files than mobile instead of everyone getting the full ~300 px JPEG.
-- **Unchanged:** CLS stays at 0 and JS is the same size, as expected.
-
-- **LCP was steadier as well as faster.** On `main`, mobile LCP swung between 2.3 and 4.4 s across runs; the optimized site stayed between 1.4 and 1.9 s.
-- **Image render delay** (part of LCP) on desktop fell from 423 ms to 33 ms once nothing blocked rendering.
-
-A laptop's network and CPU aren't Google's, so these numbers are a little kinder than PageSpeed Insights. Both measurements tell the same story.
+My laptop is faster and better connected than whatever Google runs PageSpeed on, so these numbers are a bit kinder. The pattern is the same, though. The old site's mobile LCP swung anywhere from 2.3 to 4.4 seconds depending on the run, which explains how it could score 79 one day and 93 another, and the new one barely moves.
